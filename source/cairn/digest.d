@@ -314,12 +314,34 @@ version (unittest)
 		"6dae8238b5b9a86d4218fd3399c693ab533ad29833302442e6a6de882e593ae6"~
 		"b2e16ebef35ae7fe660ab1d9e51ac044d63008492c8425c0a526309bf8fe6c3f");
 
-	ubyte[40] x;
+	Cairn128 ko;
+	ko.start("key".representation);
+	ko.put("abc".representation);
+	assert(hex(ko.finish()) ==
+		"3c009297c7fec7c63ab4ddf78e6464d70c3cd8fceb7cd63112134934eada0408");
+
+	Cairn256 co;
+	co.start(null, "ctx".representation);
+	co.put("abc".representation);
+	assert(hex(co.finish()) ==
+		"8071eca44f0dd799e73673ee1e26fd058f2164a6809a0e11be086a6f0e9b1d94"~
+		"9a5cf729c8bcebbae700d6c5def6726b9fc07461e663867715b9160d80647847");
+
+	ubyte[320] x;
 	Cairn128 g;
 	g.put("abc".representation);
 	g.squeeze(x);
-	assert(hex(x) ==
+	assert(hex(x[0 .. 40]) ==
 		"cbf4f88e5c6019c85de2277e084aa27e71278c5b45058a34f9b918af6a77482d16aa47f8ae9a1e19");
+	assert(hex(x[288 .. 320]) ==
+		"2c912aff9d483cb8fc24234b26bc5c0650bcbc03294d7a297ee4faa09fe28d08");
+	Cairn256 g2;
+	g2.put("abc".representation);
+	g2.squeeze(x);
+	assert(hex(x[0 .. 40]) ==
+		"c31f41bddf65dbc145ac5aa89c5363b014eea588a165813dc844438145691959d0e9b26e3fd1f68c");
+	assert(hex(x[288 .. 320]) ==
+		"008be4509e5c54fdbf6c3f27d16b86b76811716e1cf14cec56115b3d8d5344dc");
 }
 
 // Chunked input matches single-call input across block boundaries
@@ -519,6 +541,16 @@ unittest
 	assert(hex(cairn256Of(m)) ==
 		"6953d9d72aa9bbe129e851273df57638e675318dd5b0a78b3475bc15d99cc129"~
 		"652b5f42bcdf5af4c94b46fc4da622afa0cdccacacab77974c53054cb1b0ef28");
+	assert(hex(cairn128Of(m[0 .. chunkSize])) ==
+		"f78b4f89932daf0dd46cecf795e5e6d3d1e14d421106389b334a33264deb3d77");
+
+	// 200-byte key and 130-byte context take two LEB128 bytes each
+	Cairn256 k;
+	k.start(m[0 .. 200], m[0 .. 130]);
+	k.put(m[0 .. 20000]);
+	assert(hex(k.finish()) ==
+		"1ea05f6abfd7a43769af3b040b0f416218ec61e7810e1fe505ccbada75a8be63"~
+		"6b3a03d90e601d50367f6b6fde7ebea843493ba641ee451bb224ca174e7fb21e");
 }
 
 // wipe clears key material and leaves a fresh unkeyed digest
