@@ -42,4 +42,4 @@ For GDC, pass `-fno-weak-templates`, which makes it about 3.5 times faster.
 
 ## License
 
-CC0-1.0
+0BSD, see [LICENSE](LICENSE).
