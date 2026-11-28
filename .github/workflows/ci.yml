@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  dub:
+    strategy:
+      fail-fast: false
+      matrix:
+        dc: [dmd-latest, ldc-latest]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.dc }}
+      - run: dub test
+      - name: Fuzz 30 s
+        if: matrix.dc == 'ldc-latest'
+        run: dub run -b release-nobounds --single tools/fuzz.d -- 30
+
+  debian:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - name: Install
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends gdc gcc make libc6-dev \
+            gdc-s390x-linux-gnu gcc-s390x-linux-gnu qemu-user
+      - uses: actions/checkout@v5
+      - name: D unittests, GDC
+        run: gdc -O2 -funittest -fmain -Isource $(find source -name '*.d') -o ut && ./ut
+      - name: C vectors
+        run: make -C c check
+      - name: D unittests, GDC, s390x
+        run: |
+          s390x-linux-gnu-gdc -O2 -funittest -fmain -Isource $(find source -name '*.d') -o ut-s390x
+          qemu-s390x -L /usr/s390x-linux-gnu ./ut-s390x
+      - name: C vectors, s390x
+        run: |
+          make -C c clean
+          make -C c CC=s390x-linux-gnu-gcc
+          qemu-s390x -L /usr/s390x-linux-gnu c/test
