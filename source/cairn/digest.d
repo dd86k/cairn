@@ -3,50 +3,38 @@
 /// Sponge over `cairnPermute` with capacity twice the security level. A
 /// parameter word in the last capacity lane separates variants and modes.
 /// Key and context are absorbed ahead of the message with LEB128 length
-/// prefixes, so the output commits to all three. The final padding byte
-/// separates fixed-length digests from XOF output.
+/// prefixes, so the output commits to all three. Messages over `chunkSize`
+/// switch to the tree described in `cairn.sponge`.
 module cairn.digest;
 
-import cairn.permutation;
+import cairn.sponge;
 import std.algorithm.comparison : min;
-import std.bitmanip : littleEndianToNative, nativeToLittleEndian;
 import std.digest : digest, WrapperDigest;
+import std.parallelism : TaskPool, taskPool;
+import std.range : iota;
 
-/// Spec version stored in the parameter word.
-private enum ubyte specVersion = 1;
-
-/// Padding byte placed after the last input byte.
-private enum Domain : ubyte
-{
-	hash = 0x01, /// fixed-length digest via `finish`
-	xof  = 0x02, /// extendable output via `squeeze`
-}
-
-/// Parameter word flags.
-private enum Flag : ubyte
-{
-	keyed   = 0x01, /// key prefix present
-	context = 0x02, /// context (personalization) prefix present
-}
-
-/// Cairn sponge at 128 or 256 bits of security.
+/// Cairn hash at 128 or 256 bits of security.
 struct Cairn(uint securityBits) if (securityBits == 128 || securityBits == 256)
 {
+	private alias S = Sponge!securityBits;
+
 	/// Rate in bytes.
-	enum size_t rate = stateLanes * 8 - securityBits / 4;
+	enum size_t rate = S.rate;
 	/// Rate in bits, as `std.digest.hasBlockSize` expects.
 	enum size_t blockSize = rate * 8;
 	/// Digest length in bytes, twice the security level for collision resistance.
 	enum size_t digestSize = securityBits / 4;
 
-	static assert(rate % 8 == 0);
-
-	private ulong[stateLanes] state = initialState(0);
-	private size_t pos;
+	/// Root sponge, holding the prefix, the first chunk and leaf chaining values.
+	private S root = S.make(0);
+	/// Root right after `start`, restored by `finish`.
+	private S rootStart = S.make(0);
+	/// Leaf in progress, valid while `leafLen` is not zero.
+	private S leaf;
+	private size_t leafLen;
+	/// Message bytes absorbed so far.
+	private ulong msgLen;
 	private bool squeezing;
-	/// State right after `start`, restored by `finish`.
-	private ulong[stateLanes] startState = initialState(0);
-	private size_t startPos;
 
 	/// Resets to plain unkeyed hashing.
 	void start() @safe pure nothrow @nogc
@@ -64,40 +52,46 @@ struct Cairn(uint securityBits) if (securityBits == 128 || securityBits == 256)
 			flags |= Flag.keyed;
 		if (context.length)
 			flags |= Flag.context;
-		state = initialState(flags);
-		pos = 0;
-		squeezing = false;
+		this = typeof(this).init;
+		root = S.make(flags);
 		if (key.length)
 		{
-			absorbLength(key.length);
-			absorb(key);
+			root.absorbLength(key.length);
+			root.absorb(key);
 		}
 		if (context.length)
 		{
-			absorbLength(context.length);
-			absorb(context);
+			root.absorbLength(context.length);
+			root.absorb(context);
 		}
-		startState = state;
-		startPos = pos;
+		rootStart = root;
 	}
 
 	/// Absorbs message bytes. Not allowed after `squeeze`.
 	void put(scope const(ubyte)[] data...) @safe pure nothrow @nogc
 	{
 		assert(squeezing == false, "Cairn: put after squeeze");
-		absorb(data);
+		absorbMessage!false(data, null);
+	}
+
+	/// Absorbs message bytes like `put`, hashing full leaves on `pool`
+	/// threads, or the default pool when null. Same output as `put`.
+	void putParallel(scope const(ubyte)[] data, TaskPool pool = null)
+	{
+		assert(squeezing == false, "Cairn: put after squeeze");
+		absorbMessage!true(data, pool is null ? taskPool : pool);
 	}
 
 	/// Returns the digest and restores the state set by the last `start`.
 	ubyte[digestSize] finish() @safe pure nothrow @nogc
 	{
 		assert(squeezing == false, "Cairn: finish after squeeze");
-		pad(Domain.hash);
+		finalize(false);
 		ubyte[digestSize] r;
-		static foreach (i; 0 .. digestSize / 8)
-			r[i * 8 .. i * 8 + 8] = nativeToLittleEndian(state[i]);
-		state = startState;
-		pos = startPos;
+		root.squeeze(r);
+		root = rootStart;
+		leafLen = 0;
+		msgLen = 0;
 		return r;
 	}
 
@@ -107,94 +101,104 @@ struct Cairn(uint securityBits) if (securityBits == 128 || securityBits == 256)
 	{
 		if (squeezing == false)
 		{
-			pad(Domain.xof);
+			finalize(true);
 			squeezing = true;
 		}
-		while (output.length)
-		{
-			if (pos == rate)
-			{
-				cairnPermute(state);
-				pos = 0;
-			}
-			if ((pos & 7) == 0 && output.length >= 8)
-			{
-				size_t n = min((rate - pos) / 8, output.length / 8);
-				foreach (i; 0 .. n)
-					output[i * 8 .. i * 8 + 8] = nativeToLittleEndian(state[pos / 8 + i]);
-				pos += n * 8;
-				output = output[n * 8 .. $];
-			}
-			else
-			{
-				output[0] = cast(ubyte)(state[pos >> 3] >> ((pos & 7) * 8));
-				++pos;
-				output = output[1 .. $];
-			}
-		}
+		root.squeeze(output);
 	}
 
-	/// XORs `data` into the rate, permuting on each full block.
-	private void absorb(scope const(ubyte)[] data) @safe pure nothrow @nogc
+	/// Routes message bytes to the root, the current leaf, or bulk leaf hashing.
+	private void absorbMessage(bool parallel)(scope const(ubyte)[] data, TaskPool pool)
 	{
 		while (data.length)
 		{
-			if ((pos & 7) == 0 && data.length >= 8)
+			size_t take;
+			if (msgLen < chunkSize)
 			{
-				size_t n = min((rate - pos) / 8, data.length / 8);
-				foreach (i; 0 .. n)
-					state[pos / 8 + i] ^= littleEndianToNative!ulong(data[i * 8 .. $][0 .. 8]);
-				pos += n * 8;
-				data = data[n * 8 .. $];
+				take = cast(size_t) min(chunkSize - msgLen, data.length);
+				root.absorb(data[0 .. take]);
+			}
+			else if (leafLen == 0 && data.length >= chunkSize)
+			{
+				take = data.length / chunkSize * chunkSize;
+				static if (parallel)
+					absorbLeavesParallel(data[0 .. take], pool);
+				else
+					absorbLeaves(data[0 .. take]);
 			}
 			else
 			{
-				state[pos >> 3] ^= ulong(data[0]) << ((pos & 7) * 8);
-				++pos;
-				data = data[1 .. $];
+				if (leafLen == 0)
+					leaf = S.make(Flag.leaf);
+				take = min(chunkSize - leafLen, data.length);
+				leaf.absorb(data[0 .. take]);
+				leafLen += take;
+				if (leafLen == chunkSize)
+				{
+					leaf.seal();
+					ubyte[S.cvSize] cv;
+					leaf.squeeze(cv);
+					root.absorb(cv);
+					leafLen = 0;
+				}
 			}
-			if (pos == rate)
-			{
-				cairnPermute(state);
-				pos = 0;
-			}
+			msgLen += take;
+			data = data[take .. $];
 		}
 	}
 
-	/// Absorbs `n` as unsigned LEB128.
-	private void absorbLength(size_t n) @safe pure nothrow @nogc
+	/// Hashes whole chunks in `data` and absorbs their chaining values.
+	private void absorbLeaves(scope const(ubyte)[] data) @safe pure nothrow @nogc
 	{
-		ubyte[10] b;
-		size_t i;
-		do
+		ubyte[leafWidth * S.cvSize] cvs;
+		while (data.length)
 		{
-			ubyte v = n & 0x7F;
-			n >>= 7;
-			if (n)
-				v |= 0x80;
-			b[i++] = v;
+			size_t n = min(data.length / chunkSize, leafWidth);
+			hashFullLeaves!securityBits(data[0 .. n * chunkSize], cvs[0 .. n * S.cvSize]);
+			root.absorb(cvs[0 .. n * S.cvSize]);
+			data = data[n * chunkSize .. $];
 		}
-		while (n);
-		absorb(b[0 .. i]);
 	}
 
-	/// Applies multi-rate padding with `domain` and permutes.
-	private void pad(ubyte domain) @safe pure nothrow @nogc
+	/// Like `absorbLeaves`, spreading groups of leaves over `pool`.
+	private void absorbLeavesParallel(scope const(ubyte)[] data, TaskPool pool)
 	{
-		state[pos >> 3] ^= ulong(domain) << ((pos & 7) * 8);
-		state[rate / 8 - 1] ^= 0x80UL << 56;
-		cairnPermute(state);
-		pos = 0;
+		enum size_t group = 64;          // leaves per task
+		enum size_t batch = group * 256; // leaves per chaining value buffer
+		ubyte[] cvs = new ubyte[min(data.length / chunkSize, batch) * S.cvSize];
+		while (data.length)
+		{
+			size_t n = min(data.length / chunkSize, batch);
+			const(ubyte)[] d = data[0 .. n * chunkSize];
+			ubyte[] c = cvs[0 .. n * S.cvSize];
+			foreach (size_t g; pool.parallel(iota((n + group - 1) / group), 1))
+			{
+				size_t a = g * group;
+				size_t b = min(n, a + group);
+				hashFullLeaves!securityBits(d[a * chunkSize .. b * chunkSize], c[a * S.cvSize .. b * S.cvSize]);
+			}
+			root.absorb(c);
+			data = data[n * chunkSize .. $];
+		}
 	}
 
-	/// Zero state with the parameter word in the last capacity lane.
-	/// Layout, low byte first: "Cairn", spec version, security in bytes, flags.
-	private static ulong[stateLanes] initialState(ubyte flags) @safe pure nothrow @nogc
+	/// Closes any partial leaf and pads the root for a digest or XOF.
+	private void finalize(bool xof) @safe pure nothrow @nogc
 	{
-		ulong[stateLanes] s;
-		ubyte[8] w = ['C', 'a', 'i', 'r', 'n', specVersion, securityBits / 8, flags];
-		s[stateLanes - 1] = littleEndianToNative!ulong(w);
-		return s;
+		if (msgLen <= chunkSize)
+		{
+			root.pad(xof ? Domain.xof : Domain.hash);
+			return;
+		}
+		if (leafLen)
+		{
+			leaf.pad(Domain.leaf);
+			ubyte[S.cvSize] cv;
+			leaf.squeeze(cv);
+			root.absorb(cv);
+			leafLen = 0;
+		}
+		root.pad(xof ? Domain.treeXof : Domain.treeHash);
 	}
 }
 
@@ -271,6 +275,13 @@ version (unittest)
 	k.put("abc".representation);
 	assert(hex(k.finish()) ==
 		"86dca001d4879739d0976db58bbdf4530fe01bd68382aea9665de63a87412f1a");
+
+	Cairn256 k2;
+	k2.start("key".representation, "ctx".representation);
+	k2.put("abc".representation);
+	assert(hex(k2.finish()) ==
+		"6dae8238b5b9a86d4218fd3399c693ab533ad29833302442e6a6de882e593ae6"~
+		"b2e16ebef35ae7fe660ab1d9e51ac044d63008492c8425c0a526309bf8fe6c3f");
 
 	ubyte[40] x;
 	Cairn128 g;
@@ -374,4 +385,107 @@ unittest
 	Digest d = new Cairn128Digest();
 	d.put(cast(const(ubyte)[]) "abc");
 	assert(d.finish() == cairn128Of("abc"));
+}
+
+version (unittest)
+{
+	/// Buffered tree reference built from the sponge core, for one-shot `msg`.
+	private ubyte[] referenceTree(uint sec)(const(ubyte)[] key, const(ubyte)[] msg, bool xof, size_t outLen)
+	{
+		alias S = Sponge!sec;
+		S root = S.make(key.length ? Flag.keyed : 0);
+		if (key.length)
+		{
+			root.absorbLength(key.length);
+			root.absorb(key);
+		}
+		if (msg.length <= chunkSize)
+		{
+			root.absorb(msg);
+			root.pad(xof ? Domain.xof : Domain.hash);
+		}
+		else
+		{
+			root.absorb(msg[0 .. chunkSize]);
+			for (size_t i = chunkSize; i < msg.length; i += chunkSize)
+			{
+				const(ubyte)[] c = msg[i .. min(i + chunkSize, $)];
+				S l = S.make(Flag.leaf);
+				l.absorb(c);
+				if (c.length == chunkSize)
+					l.seal();
+				else
+					l.pad(Domain.leaf);
+				ubyte[S.cvSize] cv;
+				l.squeeze(cv);
+				root.absorb(cv);
+			}
+			root.pad(xof ? Domain.treeXof : Domain.treeHash);
+		}
+		ubyte[] r = new ubyte[outLen];
+		root.squeeze(r);
+		return r;
+	}
+}
+
+// Tree mode: streaming, bulk and parallel paths match the reference
+unittest
+{
+	static foreach (sec; [128, 256])
+	{{
+		alias D = Cairn!sec;
+		ubyte[] big = pattern(19 * chunkSize + 300);
+		foreach (size_t n; [chunkSize - 1, chunkSize, chunkSize + 1, 2 * chunkSize, 2 * chunkSize + 1,
+			9 * chunkSize, 9 * chunkSize + 77, 19 * chunkSize + 300])
+		{
+			const(ubyte)[] m = big[0 .. n];
+			ubyte[] want = referenceTree!sec(null, m, false, D.digestSize);
+
+			D one;
+			one.put(m);
+			assert(one.finish() == want);
+
+			foreach (size_t step; [1000, chunkSize - 3, chunkSize, 3 * chunkSize + 5])
+			{
+				D h;
+				D p;
+				for (size_t i; i < n; i += step)
+				{
+					h.put(m[i .. min(i + step, n)]);
+					p.putParallel(m[i .. min(i + step, n)]);
+				}
+				assert(h.finish() == want);
+				assert(p.finish() == want);
+			}
+
+			D x;
+			x.putParallel(m);
+			ubyte[300] xo;
+			x.squeeze(xo);
+			assert(xo == referenceTree!sec(null, m, true, 300));
+
+			D k;
+			k.start("key".representation);
+			k.put(m);
+			assert(k.finish() == referenceTree!sec("key".representation, m, false, D.digestSize));
+		}
+	}}
+}
+
+// Tree regression vectors, spec version 1, byte i is i % 251
+@safe unittest
+{
+	ubyte[] m = new ubyte[5 * chunkSize + 1];
+	foreach (i, ref b; m)
+		b = cast(ubyte)(i % 251);
+	assert(hex(cairn128Of(m[0 .. chunkSize + 1])) ==
+		"f798258aa76f28321f8ef7db298b4b8c23bdbfb49f2eccf2fd587f19c9dee488");
+	assert(hex(cairn256Of(m[0 .. chunkSize + 1])) ==
+		"280852dd6aebd8eef5d613b1c8bf593ed8120a6d9865b860a1ffa445d385fc55"~
+		"1718e2437b3d7e32682a87bfbce621bbbd0498dacb22ac9e7d5982fc11c598ce");
+	assert(hex(cairn128Of(m)) ==
+		"ad87a3d286ccc2fa4a43c659cdc9078e3edd6716cb1e0a9789a61ace27ee9207");
+	assert(hex(cairn256Of(m)) ==
+		"6953d9d72aa9bbe129e851273df57638e675318dd5b0a78b3475bc15d99cc129"~
+		"652b5f42bcdf5af4c94b46fc4da622afa0cdccacacab77974c53054cb1b0ef28");
 }

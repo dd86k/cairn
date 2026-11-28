@@ -15,3 +15,5 @@ cairn-test-*
 *.o
 *.obj
 *.lst
+/tools/diffusion
+/tools/hugevec
