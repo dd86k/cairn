@@ -34,6 +34,18 @@ rho-east  A[1][x] = A[1][x] <<< 1
 Measured diffusion (`tools/diffusion.d`): forward, every output bit depends on every input bit after 5 rounds.
 Backward, the same holds after 2 rounds. 16 rounds is 3.2 times the forward figure.
 
+Trail weights (`tools/trails.d`). Each active chi column costs weight 2 for differential and linear trails.
+The tool reproduces the published Xoodoo minima (2 rounds 8, 3 rounds 36) on Xoodoo's geometry.
+
+| Rounds | Differential | Linear |
+|--------|--------------|--------|
+| 2 | 8, exact | 8, exact |
+| 3 | 36 found, at least 24 proven | 36 found, at least 24 proven |
+
+The lightest 3-round trails have 2, 2 and 14 active columns. Their first theta step is in the kernel.
+The proof covers trails with a round of at most 3 active columns. Trails with more active columns in every round weigh at least 24.
+NOTE: There is no multi-round bound yet. Chaining the 3-round bound guarantees only 122 over 16 rounds.
+
 ## Sponge
 
 Every sponge starts at zero with a parameter word XORed into lane 23, which is always in the capacity.

@@ -35,11 +35,27 @@ struct Cairn(uint securityBits) if (securityBits == 128 || securityBits == 256)
 	/// Message bytes absorbed so far.
 	private ulong msgLen;
 	private bool squeezing;
+	/// Key absorbed by the last `start`.
+	private bool keyed;
 
 	/// Resets to plain unkeyed hashing.
 	void start() @safe pure nothrow @nogc
 	{
 		this = typeof(this).init;
+	}
+
+	/// Zeroes all state, key material included, and resets to unkeyed hashing.
+	/// NOTE: copies of this struct made by the caller or compiler are not wiped.
+	void wipe() @safe pure nothrow @nogc
+	{
+		wipeState();
+		this = typeof(this).init;
+	}
+
+	/// Zeroes all state on destruction.
+	~this() @safe pure nothrow @nogc
+	{
+		wipeState();
 	}
 
 	/// Resets to keyed mode with `key` and optional `context` string. Empty
@@ -53,6 +69,7 @@ struct Cairn(uint securityBits) if (securityBits == 128 || securityBits == 256)
 		if (context.length)
 			flags |= Flag.context;
 		this = typeof(this).init;
+		keyed = key.length != 0;
 		root = S.make(flags);
 		if (key.length)
 		{
@@ -139,6 +156,7 @@ struct Cairn(uint securityBits) if (securityBits == 128 || securityBits == 256)
 					ubyte[S.cvSize] cv;
 					leaf.squeeze(cv);
 					root.absorb(cv);
+					secureZero(leaf);
 					leafLen = 0;
 				}
 			}
@@ -196,9 +214,22 @@ struct Cairn(uint securityBits) if (securityBits == 128 || securityBits == 256)
 			ubyte[S.cvSize] cv;
 			leaf.squeeze(cv);
 			root.absorb(cv);
+			secureZero(cv);
+			secureZero(leaf);
 			leafLen = 0;
 		}
 		root.pad(xof ? Domain.treeXof : Domain.treeHash);
+	}
+
+	/// Zeroes every sponge state that can hold key or message data.
+	private void wipeState() @safe pure nothrow @nogc
+	{
+		if (keyed || msgLen || squeezing)
+			secureZero(root);
+		if (keyed)
+			secureZero(rootStart);
+		if (leafLen)
+			secureZero(leaf);
 	}
 }
 
@@ -488,4 +519,21 @@ unittest
 	assert(hex(cairn256Of(m)) ==
 		"6953d9d72aa9bbe129e851273df57638e675318dd5b0a78b3475bc15d99cc129"~
 		"652b5f42bcdf5af4c94b46fc4da622afa0cdccacacab77974c53054cb1b0ef28");
+}
+
+// wipe clears key material and leaves a fresh unkeyed digest
+@safe unittest
+{
+	Cairn128 h;
+	h.start("secret".representation);
+	h.put("abc".representation);
+	h.wipe();
+	assert(h.root.s == Cairn128.init.root.s && h.rootStart.s == Cairn128.init.rootStart.s);
+	assert(h.leaf.s == ulong[24].init);
+	h.put("abc".representation);
+	assert(h.finish() == cairn128Of("abc"));
+
+	ulong[4] z = [1, 2, 3, 4];
+	secureZero(z);
+	assert(z == ulong[4].init);
 }

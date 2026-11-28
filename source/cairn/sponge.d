@@ -10,6 +10,7 @@ module cairn.sponge;
 import cairn.permutation;
 import std.algorithm.comparison : min;
 import std.bitmanip : littleEndianToNative, nativeToLittleEndian;
+import core.volatile : volatileStore;
 
 /// Message bytes per tree chunk.
 enum size_t chunkSize = 8192;
@@ -47,6 +48,28 @@ package ulong paramWord(uint securityBits, ubyte flags) @safe pure nothrow @nogc
 {
 	ubyte[8] w = ['C', 'a', 'i', 'r', 'n', specVersion, cast(ubyte)(securityBits / 8), flags];
 	return littleEndianToNative!ulong(w);
+}
+
+/// Zeroes `x` with stores the optimizer keeps.
+package void secureZero(T)(ref T x) @trusted pure nothrow @nogc
+{
+	alias Impure = void function(void*, size_t) nothrow @nogc;
+	alias Pure = void function(void*, size_t) pure nothrow @nogc;
+	// HACK: volatileStore is not pure but only writes memory owned by x
+	(cast(Pure) cast(Impure) &zeroVolatile)(&x, T.sizeof);
+}
+
+/// Zeroes `n` bytes at `p` with volatile stores, 8 bytes at a time where aligned.
+private void zeroVolatile(void* p, size_t n) @system nothrow @nogc
+{
+	ubyte* b = cast(ubyte*) p;
+	size_t i;
+	for (; i < n && (cast(size_t)(b + i) & 7) != 0; ++i)
+		volatileStore(b + i, 0);
+	for (; i + 8 <= n; i += 8)
+		volatileStore(cast(ulong*)(b + i), 0);
+	for (; i < n; ++i)
+		volatileStore(b + i, 0);
 }
 
 /// Sponge state with capacity twice `securityBits`.

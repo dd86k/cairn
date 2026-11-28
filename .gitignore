@@ -17,3 +17,5 @@ cairn-test-*
 *.lst
 /tools/diffusion
 /tools/hugevec
+/tools/fuzz
+/tools/trails
