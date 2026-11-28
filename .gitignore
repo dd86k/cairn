@@ -1,0 +1,17 @@
+.dub
+docs.json
+__dummy.html
+docs/
+/cairn
+cairn.so
+cairn.dylib
+cairn.dll
+libcairn.a
+cairn.a
+cairn.lib
+cairn-test-*
+*.exe
+*.pdb
+*.o
+*.obj
+*.lst
