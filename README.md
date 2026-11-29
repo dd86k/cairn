@@ -42,7 +42,7 @@ Run with `dub run -b release-nobounds --single tools/<name>.d`.
 | Tool | Purpose |
 |------|---------|
 | `diffusion.d` | Rounds until full forward and backward diffusion |
-| `trails.d` | Differential and linear trail search |
+| `trails.d` | Differential and linear trail search, SAT bounds through cadical |
 | `fuzz.d` | Compares every way of splitting input across calls |
 | `hugevec.d` | Test vectors at 2^32 and 2^32+1 bytes |
 

@@ -37,16 +37,18 @@ Measured diffusion (`tools/diffusion.d`): forward, every output bit depends on e
 Backward, the same holds after 2 rounds. 16 rounds is 3.2 times the forward figure.
 
 Trail weights (`tools/trails.d`). Each active chi column costs weight 2 for differential and linear trails.
-The tool reproduces the published Xoodoo minima (2 rounds 8, 3 rounds 36) on Xoodoo's geometry.
+The bounds come from a SAT search over trails with column 0 of the first chi output active, which covers every trail up to translation.
+Trails it finds are checked against the layer model. On Xoodoo's geometry it reproduces the published minima (2 rounds 8, 3 rounds 36).
 
 | Rounds | Differential | Linear |
 |--------|--------------|--------|
 | 2 | 8, exact | 8, exact |
-| 3 | 36 found, at least 24 proven | 36 found, at least 24 proven |
+| 3 | 36, exact | 36, exact |
+| 4 | at least 44 proven | at least 46 proven |
 
-The lightest 3-round trails have 2, 2 and 14 active columns. Their first theta step is in the kernel.
-The proof covers trails with a round of at most 3 active columns. Trails with more active columns in every round weigh at least 24.
-NOTE: There is no multi-round bound yet. Chaining the 3-round bound guarantees only 122 over 16 rounds.
+The lightest 3-round trails have 2, 2 and 14 active columns, or 14, 2 and 2 for linear trails.
+The search cost grows about sevenfold per column at 4 rounds, so it stops near these figures.
+NOTE: Chaining gives at least 188 over 16 rounds (four 3-round bounds and one 4-round bound). That covers Cairn128 but not Cairn256.
 
 ## Sponge
 

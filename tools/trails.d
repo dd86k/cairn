@@ -12,17 +12,30 @@
 /// 3 rounds 36) check the method. Weights below are in active columns, the
 /// trail weight is twice that.
 /// Run with `dub run -b release-nobounds --single tools/trails.d -- cairn|xoodoo dc|lc [k] [cap]`.
+/// `cairn|xoodoo dc|lc sat rounds [from] [to] [m1,m2,..]` proves bounds with a SAT solver
+/// (`TRAILS_SAT`, default `cadical -q`, CryptoMiniSat gets native XORs). It raises the column
+/// count from `from` until a trail exists or `to` is passed. `mj` is a known minimum for `j`
+/// rounds, used to prune.
 module trails;
 
 import cairn.permutation : cairnRounds, roundConstants;
 import core.atomic : atomicLoad, atomicOp, cas;
 import core.bitop : bsf, popcnt;
 import std.algorithm.comparison : max, min;
+import std.algorithm.iteration : map, splitter, sum;
+import std.algorithm.searching : canFind, startsWith;
+import std.array : array, Appender, split;
 import std.conv : to;
+import std.datetime.stopwatch : AutoStart, StopWatch;
+import std.file : remove, tempDir;
+static import std.file;
+import std.format : format, formattedWrite;
+import std.path : buildPath;
+import std.process : environment, pipeProcess, ProcessPipes, Redirect, thisProcessID, wait;
 import std.parallelism : parallel;
 import std.random : Random, uniform;
 import std.range : iota;
-import std.stdio : writefln, writeln;
+import std.stdio : stdout, writefln, writeln;
 
 /// Linear layer description, shifts are (dx, dz) moving bit (x, z) to (x+dx, z+dz).
 struct Geometry
@@ -476,6 +489,403 @@ void describe(ref const Layer l, ref const Trail t)
 		inKernel(l, t.first), inKernel(l, b2));
 }
 
+/// Variable numbers of a state, `[y][x][z]`.
+alias Vars = int[64][8][3];
+
+/// Clauses in DIMACS numbering, variables from 1.
+struct Cnf
+{
+	int vars;
+	int[][] clauses;
+	/// XOR constraints kept whole, for solvers that read `x` lines.
+	int[][] xors;
+	/// Keep XORs whole instead of cutting them into clauses.
+	bool native;
+
+	/// New variable.
+	int fresh()
+	{
+		return ++vars;
+	}
+
+	/// Adds clause `c`.
+	void add(const int[] c...)
+	{
+		clauses ~= c.dup;
+	}
+
+	/// Literals `x` XOR to zero, cut into pieces of four through new variables.
+	void xorZero(const int[] x...)
+	{
+		if (native)
+		{
+			xors ~= x.dup;
+			return;
+		}
+		if (x.length > 4)
+		{
+			int t = fresh();
+			xorZero(x[0], x[1], x[2], t);
+			xorZero(t ~ x[3 .. $]);
+			return;
+		}
+		// forbid every assignment of odd parity
+		foreach (uint m; 0 .. 1u << x.length)
+		{
+			if ((popcnt(m) & 1) == 0)
+				continue;
+			int[] c = new int[x.length];
+			foreach (i, v; x)
+				c[i] = m >> i & 1 ? -v : v;
+			clauses ~= c;
+		}
+	}
+
+	/// Writes DIMACS to `path`, XORs as `x` lines.
+	void write(string path) const
+	{
+		Appender!(char[]) o;
+		o.formattedWrite("p cnf %d %d\n", vars, clauses.length + xors.length);
+		foreach (c; clauses)
+		{
+			foreach (v; c)
+				o.formattedWrite("%d ", v);
+			o.put("0\n");
+		}
+		// an `x` line asks for odd parity, so the first literal is negated
+		foreach (c; xors)
+		{
+			o.formattedWrite("x%d ", -c[0]);
+			foreach (v; c[1 .. $])
+				o.formattedWrite("%d ", v);
+			o.put("0\n");
+		}
+		std.file.write(path, o[]);
+	}
+}
+
+/// New variables for a whole state.
+Vars freshState(ref Cnf f, ref const Layer l)
+{
+	Vars v;
+	foreach (y; 0 .. 3)
+		foreach (x; 0 .. l.g.lanes)
+			foreach (z; 0 .. l.g.width)
+				v[y][x][z] = f.fresh();
+	return v;
+}
+
+/// Index `i` reduced mod `n`.
+uint wrap(int i, uint n)
+{
+	return cast(uint)((i % cast(int) n + n) % n);
+}
+
+/// Variables of `v` with planes 1 and 2 moved like `Layer.rho`.
+Vars rhoVars(ref const Layer l, ref const Vars v, int[2] s1, int[2] s2, bool back)
+{
+	int k = back ? -1 : 1;
+	Vars r = v;
+	foreach (y, s; [s1, s2])
+		foreach (x; 0 .. l.g.lanes)
+			foreach (z; 0 .. l.g.width)
+				r[y + 1][x][z] = v[y + 1][wrap(x - k * s[0], l.g.lanes)][wrap(z - k * s[1], l.g.width)];
+	return r;
+}
+
+/// Constrains `u` to the column parity mixer with `terms` applied to `t`.
+void thetaClauses(ref Cnf f, ref const Layer l, ref const Vars t, ref const Vars u, const int[2][2] terms)
+{
+	int[64][8] p;
+	foreach (x; 0 .. l.g.lanes)
+		foreach (z; 0 .. l.g.width)
+		{
+			p[x][z] = f.fresh();
+			f.xorZero(t[0][x][z], t[1][x][z], t[2][x][z], p[x][z]);
+		}
+	foreach (y; 0 .. 3)
+		foreach (x; 0 .. l.g.lanes)
+			foreach (z; 0 .. l.g.width)
+				f.xorZero(t[y][x][z], u[y][x][z],
+					p[wrap(x - terms[0][0], l.g.lanes)][wrap(z - terms[0][1], l.g.width)],
+					p[wrap(x - terms[1][0], l.g.lanes)][wrap(z - terms[1][1], l.g.width)]);
+}
+
+/// Constrains chi input `a` of the next round to the linear layer of chi output `b`.
+/// Encodes the direction where the mixer is sparse.
+void layerClauses(ref Cnf f, ref const Layer l, ref const Vars b, ref const Vars a)
+{
+	Vars ta = rhoVars(l, a, l.g.west1, l.g.west2, true);
+	Vars tb = rhoVars(l, b, l.g.east1, l.g.east2, false);
+	if (l.linear)
+		thetaClauses(f, l, ta, tb, l.transposed());
+	else
+		thetaClauses(f, l, tb, ta, l.g.theta);
+}
+
+/// Activity variables of the columns of `s`, true when any bit is set.
+int[] activity(ref Cnf f, ref const Layer l, ref const Vars s)
+{
+	int[] r;
+	foreach (x; 0 .. l.g.lanes)
+		foreach (z; 0 .. l.g.width)
+		{
+			int c = f.fresh();
+			foreach (y; 0 .. 3)
+				f.add(-s[y][x][z], c);
+			f.add(-c, s[0][x][z], s[1][x][z], s[2][x][z]);
+			r ~= c;
+		}
+	return r;
+}
+
+/// Constrains every column of chi output `b` to be compatible with chi input `a`.
+void chiClauses(ref Cnf f, ref const Layer l, ref const Vars a, ref const Vars b)
+{
+	foreach (x; 0 .. l.g.lanes)
+		foreach (z; 0 .. l.g.width)
+		{
+			int[6] v = [a[0][x][z], a[1][x][z], a[2][x][z], b[0][x][z], b[1][x][z], b[2][x][z]];
+			foreach (uint i; 0 .. 8)
+				foreach (uint o; 0 .. 8)
+				{
+					if (chiCompatible(i, o))
+						continue;
+					int[] c = new int[6];
+					foreach (j; 0 .. 6)
+						c[j] = (i | o << 3) >> j & 1 ? -v[j] : v[j];
+					f.clauses ~= c;
+				}
+		}
+}
+
+/// True when chi can map column value `i` to `o`.
+bool chiCompatible(uint i, uint o)
+{
+	if (i == 0)
+		return o == 0;
+	Affine s = chiSpace[i];
+	uint d = o ^ s.offset;
+	return d == 0 || d == s.g1 || d == s.g2 || d == (s.g1 ^ s.g2);
+}
+
+/// Unary sum of unary counts `a` and `b`, `r[i]` true exactly when at least
+/// `i + 1` are true, cut at `cap` outputs.
+int[] merge(ref Cnf f, const int[] a, const int[] b, size_t cap)
+{
+	size_t n = min(a.length + b.length, cap);
+	int[] r = new int[n];
+	foreach (ref v; r)
+		v = f.fresh();
+	foreach (i; 0 .. a.length + 1)
+		foreach (j; 0 .. b.length + 1)
+		{
+			size_t s = i + j;
+			if (s >= 1 && s <= n)
+			{
+				int[] c = [r[s - 1]];
+				if (i > 0)
+					c ~= -a[i - 1];
+				if (j > 0)
+					c ~= -b[j - 1];
+				f.add(c);
+			}
+			if (s < n)
+			{
+				int[] c = [-r[s]];
+				if (i < a.length)
+					c ~= a[i];
+				if (j < b.length)
+					c ~= b[j];
+				f.add(c);
+			}
+		}
+	return r;
+}
+
+/// Unary count of `x`, cut at `cap` outputs.
+int[] totalizer(ref Cnf f, const int[] x, size_t cap)
+{
+	if (x.length == 1)
+		return x.dup;
+	size_t h = x.length / 2;
+	return merge(f, totalizer(f, x[0 .. h], cap), totalizer(f, x[h .. $], cap), cap);
+}
+
+/// Lower bounds on active columns for 0 to `n` rounds from `known`, chained by splitting.
+uint[] chainBounds(const uint[] known, uint n)
+{
+	uint[] b = new uint[n + 1];
+	foreach (j; 1 .. n + 1)
+	{
+		b[j] = j < known.length ? known[j] : b[j - 1] + 1;
+		foreach (i; 1 .. j)
+			b[j] = max(b[j], b[i] + b[j - i]);
+	}
+	return b;
+}
+
+/// Solver command line from `TRAILS_SAT`, default cadical. The file name goes last.
+string[] solverCommand()
+{
+	return environment.get("TRAILS_SAT", "cadical -q").split;
+}
+
+/// True when the solver reads XOR lines, CryptoMiniSat.
+__gshared bool nativeXor;
+
+/// Model of a solver run, `model[v]` for variable `v`, empty when unsatisfiable.
+bool[] solve(ref const Cnf f, string name)
+{
+	string[] cmd = solverCommand();
+	string path = buildPath(tempDir, format("trails-%d-%s.cnf", thisProcessID, name));
+	f.write(path);
+	scope (exit)
+		remove(path);
+	ProcessPipes pp = pipeProcess(cmd ~ path, Redirect.stdout);
+	bool[] model = new bool[f.vars + 1];
+	bool sat;
+	foreach (line; pp.stdout.byLine)
+	{
+		if (line.startsWith("s SATISFIABLE"))
+			sat = true;
+		else if (line.startsWith("v "))
+			foreach (w; line[2 .. $].splitter)
+			{
+				int v = w.to!int;
+				if (v > 0)
+					model[v] = true;
+			}
+	}
+	int rc = wait(pp.pid);
+	if (rc != 10 && rc != 20)
+		throw new Exception(format("%s exited with %d", cmd[0], rc));
+	return sat ? model : null;
+}
+
+/// State read from `model` at variables `v`.
+State decode(ref const Layer l, const bool[] model, ref const Vars v)
+{
+	State s;
+	foreach (y; 0 .. 3)
+		foreach (x; 0 .. l.g.lanes)
+			foreach (z; 0 .. l.g.width)
+				if (model[v[y][x][z]])
+					s.p[y][x] |= 1UL << z;
+	return s;
+}
+
+/// Checks the CNF linear layer against `Layer.forward` on random states.
+void satSelfTest(ref const Layer l)
+{
+	Random rng = Random(11);
+	foreach (i; 0 .. 3)
+	{
+		Cnf f;
+		f.native = nativeXor;
+		Vars b = freshState(f, l);
+		Vars a = freshState(f, l);
+		layerClauses(f, l, b, a);
+		State s;
+		foreach (y; 0 .. 3)
+			foreach (x; 0 .. l.g.lanes)
+				s.p[y][x] = uniform!ulong(rng) & l.mask;
+		foreach (y; 0 .. 3)
+			foreach (x; 0 .. l.g.lanes)
+				foreach (z; 0 .. l.g.width)
+					f.add(s.p[y][x] >> z & 1 ? b[y][x][z] : -b[y][x][z]);
+		bool[] m = solve(f, "selftest");
+		assert(m.length && decode(l, m, a) == l.forward(s), "CNF linear layer differs from the model");
+	}
+}
+
+/// Searches `rounds`-round trails with at most `k` active columns, one of them
+/// column 0 of the first chi output. `known[j]` bounds every `j`-round trail.
+/// Returns the trail profile, empty when none exists.
+uint[] satQuery(ref const Layer l, uint rounds, uint k, const uint[] known)
+{
+	Cnf f;
+	f.native = nativeXor;
+	// b[0] is the first chi output, a[i] and b[i] the chi input and output of round i
+	Vars[] a = new Vars[rounds];
+	Vars[] b = new Vars[rounds];
+	b[0] = freshState(f, l);
+	foreach (i; 1 .. rounds)
+	{
+		a[i] = freshState(f, l);
+		layerClauses(f, l, b[i - 1], a[i]);
+		if (i + 1 < rounds)
+		{
+			b[i] = freshState(f, l);
+			chiClauses(f, l, a[i], b[i]);
+		}
+	}
+	f.add(b[0][0][0][0], b[0][1][0][0], b[0][2][0][0]);
+	// every window of rounds weighs at least its bound, and at most k minus
+	// the bounds of the rounds before and after it
+	uint[] bound = chainBounds(known, rounds);
+	if (bound[rounds] > k)
+		return null;
+	int[][] per = new int[][rounds];
+	per[0] = totalizer(f, activity(f, l, b[0]), k + 1);
+	foreach (i; 1 .. rounds)
+		per[i] = totalizer(f, activity(f, l, a[i]), k + 1);
+	foreach (i; 0 .. rounds)
+	{
+		int[] w = per[i];
+		foreach (j; i .. rounds)
+		{
+			if (j > i)
+				w = merge(f, w, per[j], k + 1);
+			uint lo = bound[j - i + 1];
+			uint hi = k - bound[i] - bound[rounds - 1 - j];
+			f.add(w[lo - 1]);
+			if (hi < w.length)
+				f.add(-w[hi]);
+		}
+	}
+
+	bool[] m = solve(f, format("%d-%d", rounds, k));
+	if (m.length == 0)
+		return null;
+
+	// check the trail against the layer model
+	uint[] profile = [l.active(decode(l, m, b[0]))];
+	foreach (i; 1 .. rounds)
+	{
+		State ai = decode(l, m, a[i]);
+		assert(ai == l.forward(decode(l, m, b[i - 1])), "trail breaks the linear layer");
+		if (i + 1 < rounds)
+		{
+			State bi = decode(l, m, b[i]);
+			foreach (c; 0 .. l.columns)
+				assert(chiCompatible(l.column(ai, c), l.column(bi, c)), "trail breaks chi");
+		}
+		profile ~= l.active(ai);
+	}
+	return profile;
+}
+
+/// Raises the bound on `rounds`-round trails from `from` to `to` active columns, stopping at a trail.
+void satSearch(ref const Layer l, uint rounds, uint from, uint to, const uint[] known)
+{
+	satSelfTest(l);
+	for (uint k = from; k <= to; k++)
+	{
+		StopWatch sw = StopWatch(AutoStart.yes);
+		uint[] p = satQuery(l, rounds, k, known);
+		long secs = sw.peek.total!"seconds";
+		if (p.length)
+		{
+			writefln("%d rounds: trail with %d active columns (weight %d), profile %s, %ds",
+				rounds, sum(p), 2 * sum(p), p, secs);
+			return;
+		}
+		writefln("%d rounds: none with at most %d, so at least %d active columns (weight %d), %ds",
+			rounds, k, k + 1, 2 * (k + 1), secs);
+		stdout.flush();
+	}
+}
 
 /// Checks the layer model: inverses, the transpose relation, and one real Cairn round.
 void selfTest(ref const Layer l)
@@ -545,6 +955,20 @@ int main(string[] args)
 {
 	Geometry g = args.length > 1 && args[1] == "xoodoo" ? xoodooGeo : cairnGeo;
 	bool lc = args.length > 2 && args[2] == "lc";
+	if (args.length > 4 && args[3] == "sat")
+	{
+		// known minima per round count, 2 rounds is exact from the enumeration
+		uint[] known = [0, 1, 4];
+		if (args.length > 7)
+			known = 0 ~ args[7].splitter(",").map!(to!uint).array;
+		nativeXor = solverCommand()[0].canFind("cryptominisat");
+		Layer l = Layer(g, lc);
+		selfTest(l);
+		writefln("%s %s, SAT search", g.name, lc ? "linear" : "differential");
+		satSearch(l, args[4].to!uint, args.length > 5 ? args[5].to!uint : 1,
+			args.length > 6 ? args[6].to!uint : uint.max, known);
+		return 0;
+	}
 	uint k = args.length > 3 ? args[3].to!uint : 3;
 	uint cap = args.length > 4 ? args[4].to!uint : 10;
 	assert(k >= 1 && k <= 3);
