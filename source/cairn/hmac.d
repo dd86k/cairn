@@ -24,6 +24,9 @@ struct CairnHMAC(uint securityBits) if (securityBits == 128 || securityBits == 2
 	/// Key zero padded to the rate, or its digest if longer than the rate.
 	private ubyte[H.rate] key;
 
+	/// No key means no inner pad, so the tag would be wrong. Use `CairnHMAC(null)` for an empty key.
+	@disable this();
+
 	/// Sets the key to `secret` and starts.
 	this(scope const(ubyte)[] secret) @safe pure nothrow @nogc
 	{
@@ -180,6 +183,8 @@ version (unittest)
 	assert(m.verify(t) == false);
 	m.put("abc".representation);
 	assert(m.verify(t[0 .. 31]) == false);
+
+	static assert(__traits(compiles, { Cairn128HMAC x; }) == false);
 
 	m.wipe();
 	assert(m.key == ubyte[160].init);

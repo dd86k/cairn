@@ -19,6 +19,7 @@ cairn-test-*
 /tools/hugevec
 /tools/fuzz
 /tools/trails
+/tools/xcheck
 /c/test
 /ut
 /ut-s390x

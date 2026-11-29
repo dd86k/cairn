@@ -21,6 +21,9 @@ jobs:
       - name: Fuzz 30 s
         if: matrix.dc == 'ldc-latest'
         run: dub run -b release-nobounds --single tools/fuzz.d -- 30
+      - name: Cross-check against C 30 s
+        if: matrix.dc == 'ldc-latest'
+        run: dub run -b release-nobounds --single tools/xcheck.d -- 30
 
   debian:
     runs-on: ubuntu-latest

@@ -44,6 +44,7 @@ Run with `dub run -b release-nobounds --single tools/<name>.d`.
 | `diffusion.d` | Rounds until full forward and backward diffusion |
 | `trails.d` | Differential and linear trail search, SAT bounds through cadical |
 | `fuzz.d` | Compares every way of splitting input across calls |
+| `xcheck.d` | Compares digest, XOF and HMAC against the C reference, needs `make` and a C23 compiler |
 | `hugevec.d` | Test vectors at 2^32 and 2^32+1 bytes |
 
 For GDC, pass `-fno-weak-templates`, which makes it about 3.5 times faster.
