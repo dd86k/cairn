@@ -105,6 +105,13 @@ The prefix is not part of the message here. A message of exactly `B` bytes is on
 Leaves are independent, so they can be hashed in parallel, with SIMD across leaves and with threads.
 A full leaf needs 52 permutation calls for Cairn128 and 64 for Cairn256.
 
+## HMAC
+
+HMAC (RFC 2104) uses the plain digest with block size equal to the rate, 160 or 128 bytes.
+A key longer than the rate is replaced by its digest first.
+Keyed mode is the native MAC and needs one pass. HMAC is for protocols that require it.
+Compare tags in constant time.
+
 ## Security claims
 
 These are generic sponge bounds, assuming the permutation behaves like a random one.
@@ -138,6 +145,13 @@ XOF of `"abc"`, output bytes 0 to 39 and 288 to 319:
 |-|---------------|------------------|
 | Cairn128 | `cbf4f88e5c6019c85de2277e084aa27e71278c5b45058a34f9b918af6a77482d16aa47f8ae9a1e19` | `2c912aff9d483cb8fc24234b26bc5c0650bcbc03294d7a297ee4faa09fe28d08` |
 | Cairn256 | `c31f41bddf65dbc145ac5aa89c5363b014eea588a165813dc844438145691959d0e9b26e3fd1f68c` | `008be4509e5c54fdbf6c3f27d16b86b76811716e1cf14cec56115b3d8d5344dc` |
+
+HMAC of `"abc"`:
+
+| Key | Cairn128 | Cairn256 |
+|-----|----------|----------|
+| `"key"` | `5fdbd2f795beb0e386c5a5145720c3d8a34b9f8383c53d70da94c66ec3f1d9b5` | `c9b824122ea3dca296f6d513975f7f27c28654796acea49e81093c548ffcab49`<br>`a11b6f0ebf3f0e0f27a6f511041472ffcfdc5d361f545d368e17d15cf6d6e905` |
+| pattern, 200 B | `bedc9b182251c2c8471fc4f9eea0b5d0f3b9704811303424fa42d01d9717aacd` | `b01c19479a38d163b6a7c839b539ffa6597283e28832c0c8b510701260dca291`<br>`a2472e534f45278f7dfa643eaf01e3986b700af5c166e9080a6ea9d53d3fe96e` |
 
 Every conforming implementation must reproduce the 2^32 vectors however the input is split across calls.
 `tools/hugevec.d` checks one 4 GiB input, odd 1000003-byte pieces and the threaded tree path.

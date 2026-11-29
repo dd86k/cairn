@@ -9,7 +9,7 @@ module cairn.digest;
 
 import cairn.sponge;
 import std.algorithm.comparison : min;
-import std.digest : digest, WrapperDigest;
+import std.digest : digest, secureEqual, WrapperDigest;
 import std.parallelism : TaskPool, taskPool;
 import std.range : iota;
 
@@ -110,6 +110,16 @@ struct Cairn(uint securityBits) if (securityBits == 128 || securityBits == 256)
 		leafLen = 0;
 		msgLen = 0;
 		return r;
+	}
+
+	/// Finishes and compares the digest with `tag` in constant time, true on match.
+	/// Restores the state like `finish`.
+	bool verify(scope const(ubyte)[] tag) @safe pure nothrow @nogc
+	{
+		ubyte[digestSize] d = finish();
+		bool ok = secureEqual(d[], tag);
+		secureZero(d);
+		return ok;
 	}
 
 	/// Fills `output` with XOF bytes. Repeated calls continue the stream.
@@ -568,4 +578,20 @@ unittest
 	ulong[4] z = [1, 2, 3, 4];
 	secureZero(z);
 	assert(z == ulong[4].init);
+}
+
+// verify compares keyed tags and restores the keyed state
+@safe unittest
+{
+	Cairn256 h;
+	h.start("key".representation);
+	h.put("abc".representation);
+	ubyte[64] t = h.finish();
+	h.put("abc".representation);
+	assert(h.verify(t));
+	t[0] ^= 1;
+	h.put("abc".representation);
+	assert(h.verify(t) == false);
+	h.put("abc".representation);
+	assert(h.verify(t[0 .. 32]) == false);
 }

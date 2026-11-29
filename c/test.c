@@ -276,6 +276,63 @@ static void test_xof(void)
 	}
 }
 
+/// HMAC of "abc" with key "key" and pattern 200 B, by variant.
+static const char *const HMAC_HEX[2][2] = {
+	{ "5fdbd2f795beb0e386c5a5145720c3d8a34b9f8383c53d70da94c66ec3f1d9b5",
+	  "c9b824122ea3dca296f6d513975f7f27c28654796acea49e81093c548ffcab49"
+	  "a11b6f0ebf3f0e0f27a6f511041472ffcfdc5d361f545d368e17d15cf6d6e905" },
+	{ "bedc9b182251c2c8471fc4f9eea0b5d0f3b9704811303424fa42d01d9717aacd",
+	  "b01c19479a38d163b6a7c839b539ffa6597283e28832c0c8b510701260dca291"
+	  "a2472e534f45278f7dfa643eaf01e3986b700af5c166e9080a6ea9d53d3fe96e" },
+};
+
+/// Count a pass if `ok`, else report `what`.
+static void expect(bool ok, const char *what)
+{
+	if (ok) {
+		passes++;
+	} else {
+		failures++;
+		printf("FAIL %s\n", what);
+	}
+}
+
+/// Check the HMAC vectors one-shot and streamed, and cairn_verify.
+static void test_hmac(void)
+{
+	uint8_t out[CAIRN256_DIGEST], want[CAIRN256_DIGEST];
+	char what[128];
+	cairn_hmac_ctx h;
+
+	for (int k = 0; k < 2; k++) {
+		const void *key = k == 0 ? "key" : (const void *)pat;
+		size_t keylen = k == 0 ? 3 : 200;
+		for (int v = CAIRN128; v <= CAIRN256; v++) {
+			size_t n = cairn_digest_size(v);
+			if (cairn_hmac(v, out, key, keylen, "abc", 3) == false)
+				exit(1);
+			snprintf(what, sizeof what, "HMAC %d key %zu one-shot",
+				v, keylen);
+			check(what, out, HMAC_HEX[k][v]);
+			if (cairn_hmac_init(&h, v, key, keylen) == false)
+				exit(1);
+			cairn_hmac_update(&h, "a", 1);
+			cairn_hmac_update(&h, "bc", 2);
+			cairn_hmac_final(&h, out);
+			snprintf(what, sizeof what, "HMAC %d key %zu streamed",
+				v, keylen);
+			check(what, out, HMAC_HEX[k][v]);
+			unhex(HMAC_HEX[k][v], want);
+			expect(cairn_verify(out, want, n), "verify equal");
+			want[n - 1] ^= 1;
+			expect(cairn_verify(out, want, n) == false,
+				"verify last byte differs");
+		}
+	}
+	expect(cairn_hmac(CAIRN128, out, nullptr, 1, "abc", 3) == false,
+		"HMAC nullptr key rejected");
+}
+
 /// Stream pattern 2^32 and 2^32+1 for variant `v` in pieces of `step`.
 static void test_huge(cairn_variant v, size_t step, uint8_t *buf)
 {
@@ -328,6 +385,7 @@ int main(int argc, char **argv)
 		test_vector(t, CAIRN256, msg, len);
 	}
 	test_xof();
+	test_hmac();
 	free(pat);
 
 	if (huge) {

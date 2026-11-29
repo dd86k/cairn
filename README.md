@@ -6,6 +6,7 @@ Nobody has analyzed it. Do not use it to protect anything.
 - Cairn128 and Cairn256, with digest, XOF, keyed and context modes.
 - Tree mode above 8 KiB, with SIMD across leaves and threads through `putParallel`.
 - Conforms to the Phobos `std.digest` API.
+- HMAC with the rate as block size, and constant-time tag checks.
 - Clean-room C23 reference in `c/`, written from SPEC.md alone. `make -C c check` runs the spec vectors.
 
 See [SPEC.md](SPEC.md) for the algorithm and test vectors.
@@ -25,6 +26,13 @@ ubyte[64] tag = h.finish();
 Cairn128 x;
 x.put(data);
 x.squeeze(output); // XOF, any length
+
+h.put(data); // finish kept key and context
+bool ok = h.verify(tag); // constant time
+
+Cairn128HMAC m = Cairn128HMAC(key);
+m.put(data);
+ubyte[32] mac = m.finish();
 ```
 
 ## Tools

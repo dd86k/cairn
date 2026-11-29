@@ -400,3 +400,93 @@ bool cairn_xof(cairn_variant v, void *out, size_t outlen,
 	cairn_wipe(&c);
 	return true;
 }
+
+/// Restart the inner hash unkeyed and absorb the HMAC key block XOR `x`.
+static void hmac_start(cairn_hmac_ctx *h, cairn_variant v, uint8_t x)
+{
+	uint8_t pad[sizeof h->key];
+	size_t rate;
+
+	(void)cairn_init(&h->inner, v, nullptr, 0, nullptr, 0);
+	rate = h->inner.rate;
+	for (size_t i = 0; i < sizeof pad; i++)
+		pad[i] = h->key[i] ^ x;
+	cairn_update(&h->inner, pad, rate);
+	wipe(pad, rate);
+}
+
+bool cairn_hmac_init(cairn_hmac_ctx *h, cairn_variant v,
+	const void *key, size_t keylen)
+{
+	size_t rate;
+
+	if (h == nullptr || (key == nullptr && keylen != 0))
+		return false;
+	if (cairn_init(&h->inner, v, nullptr, 0, nullptr, 0) == false)
+		return false;
+	rate = h->inner.rate;
+	memset(h->key, 0, sizeof h->key);
+	if (keylen > rate)
+		(void)cairn_hash(v, h->key, nullptr, 0, nullptr, 0, key, keylen);
+	else if (keylen != 0)
+		memcpy(h->key, key, keylen);
+	hmac_start(h, v, 0x36);
+	return true;
+}
+
+void cairn_hmac_update(cairn_hmac_ctx *h, const void *data, size_t len)
+{
+	cairn_update(&h->inner, data, len);
+}
+
+void cairn_hmac_final(cairn_hmac_ctx *h, void *out)
+{
+	uint8_t inner[CAIRN256_DIGEST];
+	size_t n = 2 * (size_t)h->inner.sec;
+	cairn_variant v = h->inner.sec == 16 ? CAIRN128 : CAIRN256;
+
+	if (h->inner.phase != PHASE_ABSORB) {
+		// NOTE: final after wipe yields zeros, like cairn_final.
+		memset(out, 0, n);
+		cairn_hmac_wipe(h);
+		return;
+	}
+	cairn_final(&h->inner, inner);
+	hmac_start(h, v, 0x5c);
+	cairn_update(&h->inner, inner, n);
+	cairn_final(&h->inner, out);
+	wipe(inner, sizeof inner);
+	cairn_hmac_wipe(h);
+}
+
+void cairn_hmac_wipe(cairn_hmac_ctx *h)
+{
+	wipe(h->key, sizeof h->key);
+	cairn_wipe(&h->inner);
+}
+
+bool cairn_hmac(cairn_variant v, void *out,
+	const void *key, size_t keylen, const void *msg, size_t msglen)
+{
+	cairn_hmac_ctx h;
+
+	if (msg == nullptr && msglen != 0)
+		return false;
+	if (cairn_hmac_init(&h, v, key, keylen) == false)
+		return false;
+	cairn_hmac_update(&h, msg, msglen);
+	cairn_hmac_final(&h, out);
+	return true;
+}
+
+bool cairn_verify(const void *a, const void *b, size_t len)
+{
+	// Volatile reads keep the compiler from stopping at the first difference.
+	const volatile uint8_t *x = a;
+	const volatile uint8_t *y = b;
+	uint8_t d = 0;
+
+	for (size_t i = 0; i < len; i++)
+		d |= x[i] ^ y[i];
+	return d == 0;
+}
