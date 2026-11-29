@@ -5,7 +5,7 @@
 /// plane. Offsets were picked by measured diffusion: every output bit depends
 /// on every input bit after 5 rounds, so 16 rounds gives a 3.2x margin.
 /// The round is written once over a lane type, either `ulong` or `Lanes!W`
-/// which holds W independent states, so LDC and GDC can vectorize it.
+/// which holds W independent states in SIMD vectors on LDC and GDC.
 /// NOTE: Not analyzed by anyone. Changing an offset changes every output.
 module cairn.permutation;
 
@@ -17,56 +17,112 @@ enum uint rounds = 16;
 /// Round constants, the first splitmix64 outputs from seed 0.
 immutable ulong[rounds] roundConstants = splitmix64Constants();
 
-/// One lane from each of W independent states.
+/// States per SIMD vector inside `Lanes`, 1 for plain `ulong` math.
+/// NOTE: DMD lacks vector shifts. LDC splits 256-bit vectors without AVX2, so it gets 128-bit ones there.
+version (LDC)
+	enum size_t vectorWidth = __traits(targetHasFeature, "avx2") ? 4 : 2;
+else version (GNU)
+	enum size_t vectorWidth = is(__vector(ulong[4])) ? 4 : is(__vector(ulong[2])) ? 2 : 1;
+else
+	enum size_t vectorWidth = 1;
+
+/// One lane from each of W independent states, indexed by state.
+/// NOTE: Ops are forced inline, GDC otherwise emits them as weak calls and runs 8 times slower.
 struct Lanes(size_t W)
 {
-	ulong[W] v;
+	/// States per element of `x`.
+	enum size_t width = W % vectorWidth == 0 ? vectorWidth : 1;
+	static if (width > 1)
+		alias Element = __vector(ulong[width]);
+	else
+		alias Element = ulong;
+
+	Element[W / width] x;
+
+	/// Lane of state `j`.
+	ulong opIndex(size_t j) const @safe pure nothrow @nogc
+	{
+		pragma(inline, true);
+		static if (width > 1)
+			return x[j / width][j % width];
+		else
+			return x[j];
+	}
+
+	/// Sets the lane of state `j` to `c`.
+	void opIndexAssign(ulong c, size_t j) @safe pure nothrow @nogc
+	{
+		pragma(inline, true);
+		static if (width > 1)
+			x[j / width].array[j % width] = c;
+		else
+			x[j] = c;
+	}
 
 	/// Lane-wise XOR or AND.
 	Lanes opBinary(string op)(const Lanes b) const @safe pure nothrow @nogc
 		if (op == "^" || op == "&")
 	{
+		pragma(inline, true);
 		Lanes r = void;
-		static foreach (j; 0 .. W)
-			mixin("r.v[j] = v[j] " ~ op ~ " b.v[j];");
+		static foreach (k; 0 .. W / width)
+			mixin("r.x[k] = x[k] " ~ op ~ " b.x[k];");
 		return r;
 	}
 
 	/// Lane-wise NOT.
 	Lanes opUnary(string op : "~")() const @safe pure nothrow @nogc
 	{
+		pragma(inline, true);
 		Lanes r = void;
-		static foreach (j; 0 .. W)
-			r.v[j] = ~v[j];
+		static foreach (k; 0 .. W / width)
+			r.x[k] = ~x[k];
 		return r;
 	}
 
-	/// XORs `b` into this lane, or the same constant into every state.
+	/// XORs `b` into this lane, the same constant into every state, or `t[j]` into state j.
 	void opOpAssign(string op : "^")(const Lanes b) @safe pure nothrow @nogc
 	{
-		static foreach (j; 0 .. W)
-			v[j] ^= b.v[j];
+		pragma(inline, true);
+		static foreach (k; 0 .. W / width)
+			x[k] ^= b.x[k];
 	}
 	/// ditto
 	void opOpAssign(string op : "^")(ulong c) @safe pure nothrow @nogc
 	{
-		static foreach (j; 0 .. W)
-			v[j] ^= c;
+		pragma(inline, true);
+		static foreach (k; 0 .. W / width)
+			x[k] ^= c;
+	}
+	/// ditto
+	void opOpAssign(string op : "^")(const ulong[W] t) @safe pure nothrow @nogc
+	{
+		pragma(inline, true);
+		static foreach (k; 0 .. W / width)
+		{{
+			ulong[width] s = t[k * width .. (k + 1) * width];
+			static if (width > 1)
+				x[k] ^= cast(Element) s;
+			else
+				x[k] ^= s[0];
+		}}
 	}
 }
 
 /// Left rotation of every lane by `n`.
 private ulong rol(uint n)(ulong x) @safe pure nothrow @nogc
 {
+	pragma(inline, true);
 	static assert(n > 0 && n < 64);
 	return (x << n) | (x >> (64 - n));
 }
 /// ditto
 private Lanes!W rol(uint n, size_t W)(const Lanes!W x) @safe pure nothrow @nogc
 {
+	pragma(inline, true);
 	Lanes!W r = void;
-	static foreach (j; 0 .. W)
-		r.v[j] = (x.v[j] << n) | (x.v[j] >> (64 - n));
+	static foreach (k; 0 .. W / Lanes!W.width)
+		r.x[k] = (x.x[k] << n) | (x.x[k] >> (64 - n));
 	return r;
 }
 
@@ -243,16 +299,19 @@ private ulong[rounds] splitmix64Constants() @safe pure nothrow @nogc
 // wide states match the scalar permutation
 @safe unittest
 {
-	Lanes!4[stateLanes] w;
-	ulong[stateLanes][4] s;
-	foreach (j; 0 .. 4)
-		foreach (i; 0 .. stateLanes)
-			w[i].v[j] = s[j][i] = (i + 1) * 0x9E3779B97F4A7C15 ^ j;
-	cairnPermute(w);
-	foreach (j; 0 .. 4)
-	{
-		cairnPermute(s[j]);
-		foreach (i; 0 .. stateLanes)
-			assert(w[i].v[j] == s[j][i]);
-	}
+	static foreach (W; [1, 2, 4, 8])
+	{{
+		Lanes!W[stateLanes] w;
+		ulong[stateLanes][W] s;
+		foreach (j; 0 .. W)
+			foreach (i; 0 .. stateLanes)
+				w[i][j] = s[j][i] = (i + 1) * 0x9E3779B97F4A7C15 ^ j;
+		cairnPermute(w);
+		foreach (j; 0 .. W)
+		{
+			cairnPermute(s[j]);
+			foreach (i; 0 .. stateLanes)
+				assert(w[i][j] == s[j][i]);
+		}
+	}}
 }

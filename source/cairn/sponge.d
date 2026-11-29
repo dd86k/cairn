@@ -37,11 +37,8 @@ package enum Flag : ubyte
 	fullLeaf = 0x08, /// XORed in before the last call of a full leaf
 }
 
-/// Leaves hashed side by side, wide only where the compiler vectorizes well.
-version (LDC)
-	package enum size_t leafWidth = __traits(targetHasFeature, "avx2") ? 8 : 1;
-else
-	package enum size_t leafWidth = 1;
+/// Leaves hashed side by side, one per SIMD vector slot.
+package enum size_t leafWidth = vectorWidth;
 
 /// Parameter word, low byte first: "Cairn", spec version, security in bytes, flags.
 package ulong paramWord(uint securityBits, ubyte flags) @safe pure nothrow @nogc
@@ -236,20 +233,27 @@ package void hashLeavesWide(uint securityBits, size_t W)(scope const(ubyte)[] da
 	{
 		size_t off = b * S.rate;
 		foreach (size_t i; 0 .. S.rate / 8)
-			static foreach (j; 0 .. W)
-				st[i].v[j] ^= littleEndianToNative!ulong(data[j * chunkSize + off + i * 8 .. $][0 .. 8]);
+			st[i] ^= gatherLanes!W(data, off + i * 8);
 		if (b + 1 < blocks || tail)
 			cairnPermute(st);
 	}
 	foreach (size_t i; 0 .. tail / 8)
-		static foreach (j; 0 .. W)
-			st[i].v[j] ^= littleEndianToNative!ulong(data[j * chunkSize + blocks * S.rate + i * 8 .. $][0 .. 8]);
+		st[i] ^= gatherLanes!W(data, blocks * S.rate + i * 8);
 	st[stateLanes - 1] ^= ulong(Flag.fullLeaf) << 56;
 	cairnPermute(st);
 	static foreach (j; 0 .. W)
 		foreach (size_t i; 0 .. S.cvSize / 8)
-			cvs[j * S.cvSize + i * 8 .. j * S.cvSize + i * 8 + 8] = nativeToLittleEndian(st[i].v[j]);
+			cvs[j * S.cvSize + i * 8 .. j * S.cvSize + i * 8 + 8] = nativeToLittleEndian(st[i][j]);
 	secureZero(st);
+}
+
+/// Little-endian words at byte `off` of each of the W chunks in `data`.
+private ulong[W] gatherLanes(size_t W)(scope const(ubyte)[] data, size_t off) @safe pure nothrow @nogc
+{
+	ulong[W] t = void;
+	static foreach (j; 0 .. W)
+		t[j] = littleEndianToNative!ulong(data[j * chunkSize + off .. $][0 .. 8]);
+	return t;
 }
 
 // wide leaf hashing matches one leaf at a time

@@ -141,7 +141,7 @@ void runPermutation(double trialMs, uint trials)
 	{{
 		Lanes!W[stateLanes] st;
 		Sample s = measure(() { cairnPermute(st); }, trialMs, trials);
-		sink += st[0].v[0];
+		sink += st[0][0];
 		writefln("  %-10s %10d %12.1f %10.2f", "Lanes!" ~ W.to!string, W, s.ns / W, base.ns * W / s.ns);
 	}}
 }

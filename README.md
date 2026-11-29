@@ -50,9 +50,10 @@ Run with `dub run -b release-nobounds --single tools/<name>.d`.
 | `hugevec.d` | Test vectors at 2^32 and 2^32+1 bytes |
 | `bench.d` | Speed per message size, threads and permutation width, in MB/s and cycles per byte |
 
-For GDC, pass `-fno-weak-templates`, which makes it about 3 times faster. It needs one
-gdc call over all sources, through dub it fails to link. LDC hashes 8 leaves at once
-only with AVX2 enabled, such as `-mcpu=native`.
+Leaves are hashed 4 at once with AVX2, such as LDC `-mcpu=native` or GDC
+`-march=native`, 2 at once otherwise, and one at a time on DMD. For GDC,
+`-fno-weak-templates` adds 15 to 45%. It needs one gdc call over all sources,
+through dub it fails to link.
 
 ## License
 
