@@ -17,6 +17,8 @@ See [SPEC.md](SPEC.md) for the algorithm and test vectors.
 import cairn;
 
 ubyte[32] d = cairn128Of("abc");
+ubyte[64] k = cairn256Keyed(key, context, data);
+ubyte[] o = cairn128Xof(100, data, key, context); // or fill a buffer: cairn128Xof(buf, data)
 
 Cairn256 h;
 h.start(key, context);

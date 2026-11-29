@@ -268,6 +268,49 @@ ubyte[Cairn256.digestSize] cairn256Of(T...)(T data)
 	return digest!(Cairn256, T)(data);
 }
 
+/// Digest of `data` under `key` and `context`, empty values treated as absent.
+ubyte[Cairn!securityBits.digestSize] cairnKeyed(uint securityBits)(scope const(ubyte)[] key,
+	scope const(ubyte)[] context, scope const(ubyte)[] data) @safe pure nothrow @nogc
+{
+	Cairn!securityBits h;
+	h.start(key, context);
+	h.put(data);
+	return h.finish();
+}
+
+/// Cairn128 digest of `data` under `key` and `context`.
+alias cairn128Keyed = cairnKeyed!128;
+/// Cairn256 digest of `data` under `key` and `context`.
+alias cairn256Keyed = cairnKeyed!256;
+
+/// XOF of `data`, optionally under `key` and `context`, into a buffer or a new array.
+template cairnXof(uint securityBits)
+{
+	/// Fills `output` with XOF bytes of `data`.
+	void cairnXof(scope ubyte[] output, scope const(ubyte)[] data, scope const(ubyte)[] key = null,
+		scope const(ubyte)[] context = null) @safe pure nothrow @nogc
+	{
+		Cairn!securityBits h;
+		h.start(key, context);
+		h.put(data);
+		h.squeeze(output);
+	}
+
+	/// New array of `length` XOF bytes of `data`.
+	ubyte[] cairnXof(size_t length, scope const(ubyte)[] data, scope const(ubyte)[] key = null,
+		scope const(ubyte)[] context = null) @safe pure nothrow
+	{
+		ubyte[] r = new ubyte[length];
+		cairnXof!securityBits(r, data, key, context);
+		return r;
+	}
+}
+
+/// Cairn128 XOF of `data`.
+alias cairn128Xof = cairnXof!128;
+/// Cairn256 XOF of `data`.
+alias cairn256Xof = cairnXof!256;
+
 version (unittest)
 {
 	import std.digest : isDigest, hasBlockSize, digestLength;
@@ -451,6 +494,34 @@ unittest
 	Digest d = new Cairn128Digest();
 	d.put(cast(const(ubyte)[]) "abc");
 	assert(d.finish() == cairn128Of("abc"));
+}
+
+// One-shot helpers agree with the struct
+@safe unittest
+{
+	immutable(ubyte)[] key = "key".representation;
+	immutable(ubyte)[] ctx = "ctx".representation;
+	ubyte[] m = pattern(chunkSize + 7);
+
+	Cairn256 h;
+	h.start(key, ctx);
+	h.put(m);
+	assert(cairn256Keyed(key, ctx, m) == h.finish());
+	assert(cairn128Keyed(null, null, m) == cairn128Of(m));
+
+	ubyte[300] want;
+	h.put(m);
+	h.squeeze(want);
+	ubyte[300] got;
+	cairn256Xof(got, m, key, ctx);
+	assert(got == want);
+	assert(cairn256Xof(want.length, m, key, ctx) == want);
+
+	Cairn128 x;
+	x.put(m);
+	x.squeeze(want[0 .. 40]);
+	assert(cairn128Xof(40, m) == want[0 .. 40]);
+	assert(cairn128Xof(0, m).length == 0);
 }
 
 version (unittest)

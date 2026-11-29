@@ -56,6 +56,10 @@ extern (C) nothrow @nogc
 	void cairn_update(cairn_ctx* c, const(void)* data, size_t len);
 	void cairn_final(cairn_ctx* c, void* output);
 	void cairn_squeeze(cairn_ctx* c, void* output, size_t len);
+	bool cairn_hash(cairn_variant v, void* output, const(void)* key, size_t keylen,
+		const(void)* context, size_t contextlen, const(void)* msg, size_t msglen);
+	bool cairn_xof(cairn_variant v, void* output, size_t outlen, const(void)* key, size_t keylen,
+		const(void)* context, size_t contextlen, const(void)* msg, size_t msglen);
 	bool cairn_hmac_init(cairn_hmac_ctx* h, cairn_variant v, const(void)* key, size_t keylen);
 	void cairn_hmac_update(cairn_hmac_ctx* h, const(void)* data, size_t len);
 	void cairn_hmac_final(cairn_hmac_ctx* h, void* output);
@@ -154,8 +158,19 @@ string runCase(H)(const(ubyte)[] msgAll, ref Random rng)
 	if (xd != xc)
 		return desc ~ ": xof mismatch";
 
+	// one-shot D helpers against one-shot C
+	enum uint sec = H.digestSize * 4;
+	if (cairn_hash(v, got.ptr, key.ptr, key.length, ctx.ptr, ctx.length, m.ptr, m.length) == false)
+		return desc ~ ": cairn_hash failed";
+	if (got != cairnKeyed!sec(key, ctx, m))
+		return desc ~ ": one-shot digest mismatch";
+	if (cairn_xof(v, xc.ptr, outLen, key.ptr, key.length, ctx.ptr, ctx.length, m.ptr, m.length) == false)
+		return desc ~ ": cairn_xof failed";
+	if (xc != cairnXof!sec(outLen, m, key, ctx))
+		return desc ~ ": one-shot xof mismatch";
+
 	// HMAC keyed with the context bytes, so key lengths past the rate show up
-	CairnHMAC!(H.digestSize * 4) hd = CairnHMAC!(H.digestSize * 4)(ctx);
+	CairnHMAC!sec hd = CairnHMAC!sec(ctx);
 	hd.put(m);
 	ubyte[H.digestSize] td = hd.finish();
 	cairn_hmac_ctx hc;
