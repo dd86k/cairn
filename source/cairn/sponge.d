@@ -50,13 +50,16 @@ package ulong paramWord(uint securityBits, ubyte flags) @safe pure nothrow @nogc
 	return littleEndianToNative!ulong(w);
 }
 
-/// Zeroes `x` with stores the optimizer keeps.
+/// Zeroes `x`, or the elements of slice `x`, with stores the optimizer keeps.
 package void secureZero(T)(ref T x) @trusted pure nothrow @nogc
 {
 	alias Impure = void function(void*, size_t) nothrow @nogc;
 	alias Pure = void function(void*, size_t) pure nothrow @nogc;
 	// HACK: volatileStore is not pure but only writes memory owned by x
-	(cast(Pure) cast(Impure) &zeroVolatile)(&x, T.sizeof);
+	static if (is(T == U[], U))
+		(cast(Pure) cast(Impure) &zeroVolatile)(x.ptr, x.length * U.sizeof);
+	else
+		(cast(Pure) cast(Impure) &zeroVolatile)(&x, T.sizeof);
 }
 
 /// Zeroes `n` bytes at `p` with volatile stores, 8 bytes at a time where aligned.
@@ -211,6 +214,7 @@ package void hashFullLeaves(uint securityBits)(scope const(ubyte)[] data, scope 
 		l.absorb(data[0 .. chunkSize]);
 		l.seal();
 		l.squeeze(cvs[0 .. S.cvSize]);
+		secureZero(l);
 		data = data[chunkSize .. $];
 		cvs = cvs[S.cvSize .. $];
 	}
@@ -245,6 +249,7 @@ package void hashLeavesWide(uint securityBits, size_t W)(scope const(ubyte)[] da
 	static foreach (j; 0 .. W)
 		foreach (size_t i; 0 .. S.cvSize / 8)
 			cvs[j * S.cvSize + i * 8 .. j * S.cvSize + i * 8 + 8] = nativeToLittleEndian(st[i].v[j]);
+	secureZero(st);
 }
 
 // wide leaf hashing matches one leaf at a time

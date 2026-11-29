@@ -166,6 +166,7 @@ struct Cairn(uint securityBits) if (securityBits == 128 || securityBits == 256)
 					ubyte[S.cvSize] cv;
 					leaf.squeeze(cv);
 					root.absorb(cv);
+					secureZero(cv);
 					secureZero(leaf);
 					leafLen = 0;
 				}
@@ -186,6 +187,7 @@ struct Cairn(uint securityBits) if (securityBits == 128 || securityBits == 256)
 			root.absorb(cvs[0 .. n * S.cvSize]);
 			data = data[n * chunkSize .. $];
 		}
+		secureZero(cvs);
 	}
 
 	/// Like `absorbLeaves`, spreading groups of leaves over `pool`.
@@ -208,6 +210,7 @@ struct Cairn(uint securityBits) if (securityBits == 128 || securityBits == 256)
 			root.absorb(c);
 			data = data[n * chunkSize .. $];
 		}
+		secureZero(cvs);
 	}
 
 	/// Closes any partial leaf and pads the root for a digest or XOF.
@@ -578,6 +581,11 @@ unittest
 	ulong[4] z = [1, 2, 3, 4];
 	secureZero(z);
 	assert(z == ulong[4].init);
+
+	ubyte[] sl = [1, 2, 3];
+	ubyte* p = &sl[0];
+	secureZero(sl);
+	assert(&sl[0] == p && sl == [0, 0, 0]);
 }
 
 // verify compares keyed tags and restores the keyed state
