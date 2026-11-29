@@ -48,8 +48,11 @@ Run with `dub run -b release-nobounds --single tools/<name>.d`.
 | `fuzz.d` | Compares every way of splitting input across calls |
 | `xcheck.d` | Compares digest, XOF and HMAC against the C reference, needs `make` and a C23 compiler |
 | `hugevec.d` | Test vectors at 2^32 and 2^32+1 bytes |
+| `bench.d` | Speed per message size, threads and permutation width, in MB/s and cycles per byte |
 
-For GDC, pass `-fno-weak-templates`, which makes it about 3.5 times faster.
+For GDC, pass `-fno-weak-templates`, which makes it about 3 times faster. It needs one
+gdc call over all sources, through dub it fails to link. LDC hashes 8 leaves at once
+only with AVX2 enabled, such as `-mcpu=native`.
 
 ## License
 
